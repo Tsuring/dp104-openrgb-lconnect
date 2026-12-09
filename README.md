@@ -10,13 +10,15 @@ This is an experimental source project for a custom OpenRGB build and a matching
 
 **Current status:** the tested firmware pair includes circular PLC receive draining and a master UART FIFO correction. A seven-minute real L-Connect observation completed 8,067 additional frames without exchange failures, frame failures or recovery attempts. Typing, short idle/reuse and lighting-option changes were confirmed on the tested unit. Hours-long idle/reuse remains untested; this is experimental firmware, not a general stability guarantee.
 
+On December 9, 2026, a physical same-port reconnect restored Twinkle in the running OpenRGB process without an effect change or a manual reconnect in L-Connect. Boot-time discovery remains unverified.
+
 ## Features
 
 - A real HID detector that registers the keyboard only after an end-to-end PLC capability check.
 - Full 104-color frames with chunked transfer, CRC validation and atomic publication.
 - L-Connect compatibility mode with horizontal Wave projection based on key coordinates. Ordinary OpenRGB keyboard mode preserves individual LED index order.
 - A latest-frame mailbox that keeps keyboard I/O separate from other controllers.
-- Bounded recovery after transient errors: fresh capability negotiation followed by the latest frame, using a new transaction.
+- Windows recovery after transient errors or a same-port USB reconnect, with fresh capability negotiation and streaming resuming from the newest frame.
 - A one-second ownership lease that returns lighting to the built-in renderer when host frames stop.
 - Source, target manifests, firmware builders, protocol documentation and tests.
 
@@ -63,7 +65,7 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-This checks the adapter API and test bindings; it does not build, launch or install a complete OpenRGB server. The integrated test configuration passed **24/24 CTest cases**. Tests use simulated bindings and do not access USB hardware.
+This checks the adapter API and test bindings; it does not build, launch or install a complete OpenRGB server. The integrated test configuration passed **26/26 CTest cases**. Tests use simulated bindings and do not access USB hardware.
 
 ### Firmware review tools
 

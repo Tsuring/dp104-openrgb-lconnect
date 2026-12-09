@@ -54,7 +54,13 @@ enum class StubMode
     FailFreeze,
     FailReceiver,
     FailPage,
-    EarlyZeroNoAck
+    EarlyZeroNoAck,
+    LateShortRead,
+    LateReadError,
+    LateNack,
+    IncumbentAckBeforeDeadline,
+    IncumbentAckAfterDeadline,
+    IncumbentAckAfterObservationWindow
 };
 
 struct HidStub
@@ -67,15 +73,24 @@ struct HidStub
     bool waitOnEmptyRead = false;
     bool returnZeroOnNextRead = false;
     bool injectOriginalForeign = false;
-    bool injectLateAckBeforeMasterCapture = false;
+    bool injectLateAckDuringObservation = true;
+    bool injectLateForeignDuringObservation = false;
+    bool lateObservationEventInjected = false;
     bool failurePhase = false;
     uint8_t failedOperation = 0u;
     uint8_t failedTransaction = 0u;
+    uint8_t lateReplyDeviceStatus = DP104_OK;
+    int lateAckDelayMs = 0;
     uint16_t failingPageOffset = 0u;
     uint32_t queriesOnCurrentPage = 0u;
     std::chrono::steady_clock::time_point originalFailureWriteAt = {};
+    std::chrono::steady_clock::time_point lateObservationFaultAt = {};
+    std::chrono::steady_clock::time_point lateReplyReadAt = {};
     std::chrono::steady_clock::time_point failureMasterWriteAt = {};
+    uint32_t readsAtLateObservationStart = 0u;
     uint32_t readsAtFailureMasterWrite = 0u;
+    uint32_t failureF4Writes = 0u;
+    uint32_t failureF4WritesAtLateReplyRead = UINT32_MAX;
     int closeCalls = 0;
 };
 
@@ -85,6 +100,17 @@ void ResetStub(StubMode mode = StubMode::Normal)
 {
     g_stub = HidStub{};
     g_stub.mode = mode;
+    if(mode == StubMode::EarlyZeroNoAck)
+    {
+        g_stub.injectLateAckDuringObservation = false;
+        g_stub.injectLateForeignDuringObservation = true;
+    }
+    if(mode == StubMode::LateNack)
+        g_stub.lateReplyDeviceStatus = 1u;
+    if(mode == StubMode::IncumbentAckAfterDeadline)
+        g_stub.lateAckDelayMs = 120;
+    if(mode == StubMode::IncumbentAckAfterObservationWindow)
+        g_stub.lateAckDelayMs = 610;
     for(size_t i = 0; i < g_stub.f5Blob.size(); ++i)
         g_stub.f5Blob[i] = static_cast<uint8_t>(i * 13u + 7u);
     g_stub.f5Blob[0] = 'P';
@@ -227,13 +253,15 @@ Report MakeF3Reply(const Report& request)
     return response;
 }
 
-void QueueFailureForeign(HidStub& stub)
+void QueueFailureLateResponse(HidStub& stub)
 {
     Report foreign = {};
     foreign[0] = DP104_COMMAND;
     foreign[1] = stub.failedOperation;
     foreign[2] = stub.failedTransaction;
-    foreign[3] = DP104_OK;
+    foreign[3] = stub.lateReplyDeviceStatus;
+    foreign[4] = 0xa5u;
+    foreign[31] = 0x5au;
     stub.queuedReports.push_back(foreign);
 }
 
@@ -263,10 +291,13 @@ void HandleWrite(const Report& request)
         g_stub.failedOperation = request[1];
         g_stub.failedTransaction = request[2];
         g_stub.originalFailureWriteAt = std::chrono::steady_clock::now();
-        if(g_stub.mode == StubMode::EarlyZeroNoAck)
+        if(g_stub.mode == StubMode::EarlyZeroNoAck ||
+           g_stub.mode == StubMode::IncumbentAckBeforeDeadline ||
+           g_stub.mode == StubMode::IncumbentAckAfterDeadline)
         {
             g_stub.returnZeroOnNextRead = true;
-            g_stub.waitOnEmptyRead = true;
+            if(g_stub.mode == StubMode::EarlyZeroNoAck)
+                g_stub.waitOnEmptyRead = true;
         }
         if(g_stub.injectOriginalForeign)
         {
@@ -290,10 +321,9 @@ void HandleWrite(const Report& request)
         {
             g_stub.failureMasterWriteAt = std::chrono::steady_clock::now();
             g_stub.readsAtFailureMasterWrite = static_cast<uint32_t>(g_stub.readTimeouts.size());
+            ++g_stub.failureF4Writes;
             if(g_stub.mode == StubMode::FailMasterCapture) return;
         }
-        if(g_stub.failurePhase && g_stub.injectLateAckBeforeMasterCapture)
-            QueueFailureForeign(g_stub);
         g_stub.queuedReports.push_back(MakeF4Reply(request));
         return;
     }
@@ -403,6 +433,47 @@ int HID_API_CALL hid_read_timeout(hid_device* device, unsigned char* data,
         return -1;
     bool returnEarlyZero = false;
     g_stub.readTimeouts.push_back(milliseconds);
+#if DP104_CAPTURE_FAILURE_DIAGNOSTICS
+    const bool passiveObservationRead = g_stub.failurePhase && milliseconds >= 400;
+    if(passiveObservationRead && !g_stub.lateObservationEventInjected)
+    {
+        g_stub.lateObservationEventInjected = true;
+        g_stub.readsAtLateObservationStart =
+            static_cast<uint32_t>(g_stub.readTimeouts.size());
+        if(g_stub.mode == StubMode::LateShortRead)
+        {
+            g_stub.lateObservationFaultAt = std::chrono::steady_clock::now();
+            g_stub.failureF4WritesAtLateReplyRead = g_stub.failureF4Writes;
+            return 11;
+        }
+        if(g_stub.mode == StubMode::LateReadError)
+        {
+            g_stub.lateObservationFaultAt = std::chrono::steady_clock::now();
+            g_stub.failureF4WritesAtLateReplyRead = g_stub.failureF4Writes;
+            return -1;
+        }
+        if(g_stub.injectLateForeignDuringObservation)
+        {
+            Report foreign = {};
+            foreign[0] = DP104_COMMAND;
+            foreign[1] = DP104_OP_STATUS;
+            foreign[2] = 0x54u;
+            g_stub.queuedReports.push_back(foreign);
+        }
+        if(g_stub.injectLateAckDuringObservation)
+        {
+            if(g_stub.lateAckDelayMs > 0)
+                std::this_thread::sleep_for(std::chrono::milliseconds(g_stub.lateAckDelayMs));
+            QueueFailureLateResponse(g_stub);
+            const Report report = g_stub.queuedReports.front();
+            g_stub.queuedReports.pop_front();
+            std::memcpy(data, report.data(), DP104_REPORT_BYTES);
+            g_stub.lateReplyReadAt = std::chrono::steady_clock::now();
+            g_stub.failureF4WritesAtLateReplyRead = g_stub.failureF4Writes;
+            return DP104_REPORT_BYTES;
+        }
+    }
+#endif
     if(g_stub.returnZeroOnNextRead)
     {
         g_stub.returnZeroOnNextRead = false;
@@ -429,7 +500,94 @@ void HID_API_CALL hid_close(hid_device* device)
 
 int main()
 {
-#if DP104_CAPTURE_FAILURE_DIAGNOSTICS
+#if DP104_CAPTURE_FAILURE_DIAGNOSTICS && DP104_CAPTURE_EMULATE_INCUMBENT_ZERO_READ
+    using dp104::openrgb::DP104_CAPTURE_COMPLETE;
+    using dp104::openrgb::DP104_CAPTURE_COUNTER_FAILURES;
+    using dp104::openrgb::DP104_LATE_REPLY_MATCHED_RESPONSE;
+    using dp104::openrgb::DP104_LATE_REPLY_WINDOW_OVERRUN;
+
+    const auto exercise = [](StubMode mode, bool expectBeforeDeadline)
+    {
+        ResetRuntimeStatus();
+        ResetCapture();
+        ResetStub(mode);
+        hid_device_ device = {20};
+        Dp104HidTransport transport(&device);
+        SetupCaps(transport);
+        Report failedRequest = {};
+        Report response = {};
+        failedRequest[0] = DP104_COMMAND;
+        failedRequest[1] = DP104_OP_DATA;
+        failedRequest[2] = expectBeforeDeadline ? 0x61u : 0x62u;
+
+        CHECK(!transport.Exchange(failedRequest, response));
+        const auto& capture = g_dp104FailureCapture;
+        CHECK(capture.state.load(std::memory_order_acquire) == DP104_CAPTURE_COMPLETE);
+        CHECK(capture.originalFailureElapsedMs < 100u);
+        CHECK(capture.runtimeCounters[DP104_CAPTURE_COUNTER_FAILURES] == 1u);
+        CHECK(capture.lateObservationRequestedMs ==
+              dp104::openrgb::DP104_LATE_REPLY_OBSERVATION_MS);
+        CHECK(capture.lateObservationElapsedMs <
+              dp104::openrgb::DP104_LATE_REPLY_OBSERVATION_MS);
+        CHECK(capture.lateObservationWindowOverrun == 0u);
+        CHECK(capture.lateObservationStatus == DP104_LATE_REPLY_MATCHED_RESPONSE);
+        CHECK(capture.lateResponseHeaderMatched == 1u);
+        CHECK(capture.lateAckSeen == 1u);
+        CHECK(capture.lateResponseDeviceStatus == DP104_OK);
+        CHECK(capture.lateResponse[0] == DP104_COMMAND);
+        CHECK(capture.lateResponse[1] == DP104_OP_DATA);
+        CHECK(capture.lateResponse[2] == failedRequest[2]);
+        CHECK(capture.lateResponse[3] == DP104_OK);
+        CHECK(capture.lateResponse[4] == 0xa5u);
+        CHECK(capture.lateResponse[31] == 0x5au);
+        CHECK(capture.lateResponseBeforeDeadline == (expectBeforeDeadline ? 1u : 0u));
+        if(expectBeforeDeadline)
+            CHECK(capture.lateResponseDeadlineDeltaUs < 0);
+        else
+            CHECK(capture.lateResponseDeadlineDeltaUs >= 0);
+        CHECK(capture.lateResponseElapsedMs < 100u || !expectBeforeDeadline);
+        if(!expectBeforeDeadline)
+            CHECK(capture.lateResponseElapsedMs > 100u);
+        CHECK(CountWrites(DP104_OP_DATA) == 1u);
+        CHECK(g_stub.failureF4WritesAtLateReplyRead == 0u);
+        CHECK(g_stub.lateReplyReadAt <= g_stub.failureMasterWriteAt);
+        CHECK(g_dp104RuntimeStatus.exchangeFailures.load(
+                  std::memory_order_relaxed) == 1u);
+        transport.Close();
+    };
+
+    exercise(StubMode::IncumbentAckBeforeDeadline, true);
+    exercise(StubMode::IncumbentAckAfterDeadline, false);
+    {
+        ResetRuntimeStatus();
+        ResetCapture();
+        ResetStub(StubMode::IncumbentAckAfterObservationWindow);
+        hid_device_ device = {21};
+        Dp104HidTransport transport(&device);
+        SetupCaps(transport);
+        Report failedRequest = {};
+        Report response = {};
+        failedRequest[0] = DP104_COMMAND;
+        failedRequest[1] = DP104_OP_DATA;
+        failedRequest[2] = 0x63u;
+
+        CHECK(!transport.Exchange(failedRequest, response));
+        const auto& capture = g_dp104FailureCapture;
+        CHECK(capture.state.load(std::memory_order_acquire) == DP104_CAPTURE_COMPLETE);
+        CHECK(capture.lateObservationRequestedMs ==
+              dp104::openrgb::DP104_LATE_REPLY_OBSERVATION_MS);
+        CHECK(capture.lateObservationElapsedMs >=
+              dp104::openrgb::DP104_LATE_REPLY_OBSERVATION_MS);
+        CHECK(capture.lateObservationWindowOverrun == 1u);
+        CHECK(capture.lateObservationStatus == DP104_LATE_REPLY_WINDOW_OVERRUN);
+        CHECK(capture.lateResponseHeaderMatched == 1u);
+        CHECK(capture.lateAckSeen == 1u);
+        CHECK(capture.lateResponseBeforeDeadline == 0u);
+        CHECK(capture.lateResponseDeadlineDeltaUs >= 0);
+        CHECK(g_stub.failureF4WritesAtLateReplyRead == 0u);
+        transport.Close();
+    }
+#elif DP104_CAPTURE_FAILURE_DIAGNOSTICS
     using dp104::openrgb::DP104_CAPTURE_ARMED;
     using dp104::openrgb::DP104_CAPTURE_COMPLETE;
     using dp104::openrgb::DP104_CAPTURE_DISABLED;
@@ -439,6 +597,11 @@ int main()
     using dp104::openrgb::DP104_CAPTURE_QUERY_TIMEOUT;
     using dp104::openrgb::DP104_CAPTURE_COUNTER_EXCHANGES;
     using dp104::openrgb::DP104_CAPTURE_COUNTER_FAILURES;
+    using dp104::openrgb::DP104_LATE_REPLY_MATCHED_RESPONSE;
+    using dp104::openrgb::DP104_LATE_REPLY_READ_ERROR;
+    using dp104::openrgb::DP104_LATE_REPLY_SHORT_READ;
+    using dp104::openrgb::DP104_LATE_REPLY_WINDOW_ELAPSED;
+    using dp104::openrgb::DP104_LATE_REPLY_WINDOW_OVERRUN;
     using dp104::openrgb::DP104_CAPTURE_QUERY_APP_INFO;
     using dp104::openrgb::DP104_CAPTURE_QUERY_F5_PAGES;
     using dp104::openrgb::DP104_CAPTURE_QUERY_MASTER_FAILURE;
@@ -509,7 +672,6 @@ int main()
         ResetCapture();
         ResetStub();
         g_stub.injectOriginalForeign = true;
-        g_stub.injectLateAckBeforeMasterCapture = true;
         g_stub.waitOnEmptyRead = true;
         hid_device_ device = {4};
         Dp104HidTransport transport(&device);
@@ -537,10 +699,22 @@ int main()
         CHECK(capture.originalForeignFirstSeen == 1u);
         CHECK(capture.originalForeignFirstReport[1] == DP104_OP_STATUS);
         CHECK(capture.originalForeignLastReport[1] == DP104_OP_STATUS);
-        CHECK(capture.foreignReportsDrained == 1u);
-        CHECK(capture.foreignFirstReport[1] == DP104_OP_DATA);
-        CHECK(capture.foreignLastReport[2] == 0x77u);
-        CHECK(capture.queryForeignReports[DP104_CAPTURE_QUERY_MASTER_FAILURE] == 1u);
+        CHECK(capture.foreignReportsDrained == 0u);
+        CHECK(capture.queryForeignReports[DP104_CAPTURE_QUERY_MASTER_FAILURE] == 0u);
+        CHECK(capture.lateObservationRequestedMs ==
+              dp104::openrgb::DP104_LATE_REPLY_OBSERVATION_MS);
+        CHECK(capture.lateObservationElapsedMs <
+              dp104::openrgb::DP104_LATE_REPLY_OBSERVATION_MS);
+        CHECK(capture.lateObservationStatus == DP104_LATE_REPLY_MATCHED_RESPONSE);
+        CHECK(capture.lateResponseHeaderMatched == 1u);
+        CHECK(capture.lateAckSeen == 1u);
+        CHECK(capture.lateResponseDeviceStatus == DP104_OK);
+        CHECK(capture.lateResponseElapsedMs >= 99u);
+        CHECK(capture.lateResponseBeforeDeadline == 0u);
+        CHECK(capture.lateResponseDeadlineDeltaUs >= 0);
+        CHECK(capture.lateResponse[4] == 0xa5u && capture.lateResponse[31] == 0x5au);
+        CHECK(g_stub.failureF4WritesAtLateReplyRead == 0u);
+        CHECK(g_stub.lateReplyReadAt <= g_stub.failureMasterWriteAt);
         CHECK(capture.runtimeCounters[DP104_CAPTURE_COUNTER_EXCHANGES] == 2u);
         CHECK(capture.runtimeCounters[DP104_CAPTURE_COUNTER_FAILURES] == 1u);
         CHECK(capture.runtimeCounters[DP104_CAPTURE_COUNTER_EXCHANGES] ==
@@ -624,16 +798,77 @@ int main()
         CHECK(capture.runtimeCounters[DP104_CAPTURE_COUNTER_FAILURES] == 1u);
         CHECK(CountWrites(DP104_OP_COMMIT) == 1u);
         const uint32_t originalReadCount =
-            g_stub.readsAtFailureMasterWrite -
+            g_stub.readsAtLateObservationStart -
             static_cast<uint32_t>(readsBeforeFailure);
         CHECK(originalReadCount >= 2u && originalReadCount <= 3u);
         CHECK(capture.originalFailureElapsedMs >= 99u &&
               capture.originalFailureElapsedMs < 250u);
         const auto elapsedToF4 = std::chrono::duration_cast<std::chrono::milliseconds>(
             g_stub.failureMasterWriteAt - g_stub.originalFailureWriteAt);
-        CHECK(elapsedToF4.count() >= 99);
-        CHECK(elapsedToF4.count() < 250);
+        CHECK(elapsedToF4.count() >= 599);
+        CHECK(elapsedToF4.count() < 700);
+        CHECK(capture.lateObservationRequestedMs ==
+              dp104::openrgb::DP104_LATE_REPLY_OBSERVATION_MS);
+        CHECK(capture.lateObservationElapsedMs >= 490u &&
+              capture.lateObservationElapsedMs < 550u);
+        CHECK(capture.lateObservationStatus == DP104_LATE_REPLY_WINDOW_ELAPSED);
+        CHECK(capture.lateResponseHeaderMatched == 0u);
+        CHECK(capture.lateAckSeen == 0u);
+        CHECK(capture.lateObservationForeignCount == 1u);
+        CHECK(capture.lateObservationForeignFirstReport[1] == DP104_OP_STATUS);
+        CHECK(capture.lateObservationForeignLastReport[1] == DP104_OP_STATUS);
         transport.Close();
+    }
+
+    {
+        const StubMode modes[] = {StubMode::LateShortRead, StubMode::LateReadError,
+                                  StubMode::LateNack};
+        for(size_t index = 0; index < sizeof(modes) / sizeof(modes[0]); ++index)
+        {
+            ResetRuntimeStatus();
+            ResetCapture();
+            ResetStub(modes[index]);
+            hid_device_ device = {30 + static_cast<int>(index)};
+            Dp104HidTransport transport(&device);
+            SetupCaps(transport);
+            g_stub.waitOnEmptyRead = true;
+            Report failedRequest = {};
+            Report response = {};
+            failedRequest[0] = DP104_COMMAND;
+            failedRequest[1] = DP104_OP_DATA;
+            failedRequest[2] = static_cast<uint8_t>(0x70u + index);
+
+            CHECK(!transport.Exchange(failedRequest, response));
+            const auto& capture = g_dp104FailureCapture;
+            CHECK(capture.runtimeCounters[DP104_CAPTURE_COUNTER_FAILURES] == 1u);
+            CHECK(capture.lateObservationRequestedMs ==
+                  dp104::openrgb::DP104_LATE_REPLY_OBSERVATION_MS);
+            CHECK(capture.lateAckSeen == 0u);
+            CHECK(CountWrites(DP104_OP_DATA) == 1u);
+            CHECK(g_stub.failureF4WritesAtLateReplyRead == 0u);
+            if(modes[index] == StubMode::LateShortRead)
+            {
+                CHECK(capture.lateObservationStatus == DP104_LATE_REPLY_SHORT_READ);
+                CHECK(capture.lateObservationShortReadCount == 1u);
+                CHECK(capture.lateObservationReadErrorCount == 0u);
+                CHECK(capture.lateResponseHeaderMatched == 0u);
+            }
+            else if(modes[index] == StubMode::LateReadError)
+            {
+                CHECK(capture.lateObservationStatus == DP104_LATE_REPLY_READ_ERROR);
+                CHECK(capture.lateObservationReadErrorCount == 1u);
+                CHECK(capture.lateObservationShortReadCount == 0u);
+                CHECK(capture.lateResponseHeaderMatched == 0u);
+            }
+            else
+            {
+                CHECK(capture.lateObservationStatus == DP104_LATE_REPLY_MATCHED_RESPONSE);
+                CHECK(capture.lateResponseHeaderMatched == 1u);
+                CHECK(capture.lateResponseDeviceStatus == 1u);
+                CHECK(capture.lateResponse[3] == 1u);
+            }
+            transport.Close();
+        }
     }
 
     {

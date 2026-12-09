@@ -1,13 +1,25 @@
 #include "Dp104HidTransport.h"
 #include "Dp104RuntimeStatus.h"
+#include "Dp104WindowsHidIo.h"
 
 #if defined(DP104_CAPTURE_FAILURE_DIAGNOSTICS) && DP104_CAPTURE_FAILURE_DIAGNOSTICS
 #include "Dp104FailureCapture.h"
 #endif
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <utility>
+
+#ifndef DP104_CAPTURE_EMULATE_INCUMBENT_ZERO_READ
+#define DP104_CAPTURE_EMULATE_INCUMBENT_ZERO_READ 0
+#endif
+
+#if DP104_CAPTURE_EMULATE_INCUMBENT_ZERO_READ && \
+    (!defined(DP104_CAPTURE_FAILURE_DIAGNOSTICS) || !DP104_CAPTURE_FAILURE_DIAGNOSTICS)
+#error DP104_CAPTURE_EMULATE_INCUMBENT_ZERO_READ requires failure diagnostics
+#endif
 
 #if defined(DP104_CAPTURE_FAILURE_DIAGNOSTICS) && DP104_CAPTURE_FAILURE_DIAGNOSTICS
 #include <random>
@@ -22,6 +34,33 @@ namespace
 const int kHidOutputReportBytes = DP104_REPORT_BYTES + 1;
 const int kHidInputReportBytes = DP104_REPORT_BYTES;
 const int kReadTimeoutMs = 100;
+const std::chrono::milliseconds kLateFrameAckGrace(50);
+
+/* The legacy view remains for portable HIDAPI mocks. Production Windows
+ * DP104 traffic uses its own completion-safe I/O owner; other OpenRGB
+ * controllers keep the installed HIDAPI and their existing handles. */
+struct RawIoView
+{
+    hid_device* legacy;
+    Dp104WindowsHidIo* windows;
+
+    bool IsOpen() const
+    {
+        return windows ? windows->IsOpen() : legacy != nullptr;
+    }
+
+    int Write(const unsigned char* data, size_t length) const
+    {
+        return windows ? windows->Write(data, length)
+                       : hid_write(legacy, data, length);
+    }
+
+    int Read(unsigned char* data, size_t length, int timeoutMs) const
+    {
+        return windows ? windows->Read(data, length, timeoutMs)
+                       : hid_read_timeout(legacy, data, length, timeoutMs);
+    }
+};
 
 #if defined(DP104_CAPTURE_FAILURE_DIAGNOSTICS) && DP104_CAPTURE_FAILURE_DIAGNOSTICS
 const uint8_t kAppInfoOperation = 0xf2u;
@@ -162,6 +201,90 @@ void RecordOriginalForeign(OriginalForeignSummary& summary,
     ++summary.count;
 }
 
+void ObserveLateReply(RawIoView device, const host::Report& request,
+                      const std::chrono::steady_clock::time_point& exchangeStarted,
+                      const std::chrono::steady_clock::time_point& originalDeadline)
+{
+    Dp104FailureCapture& capture = g_dp104FailureCapture;
+    capture.lateObservationRequestedMs = DP104_LATE_REPLY_OBSERVATION_MS;
+    const auto observationStarted = std::chrono::steady_clock::now();
+    const auto passiveDeadline = originalDeadline +
+        std::chrono::milliseconds(DP104_LATE_REPLY_OBSERVATION_MS);
+
+    if(!device.IsOpen())
+    {
+        ++capture.lateObservationReadErrorCount;
+        capture.lateObservationStatus = DP104_LATE_REPLY_READ_ERROR;
+    }
+    else
+    {
+        std::array<unsigned char, kHidInputReportBytes> input = {{0}};
+        for(;;)
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if(now >= passiveDeadline)
+            {
+                capture.lateObservationStatus = capture.lateObservationWindowOverrun
+                    ? DP104_LATE_REPLY_WINDOW_OVERRUN
+                    : DP104_LATE_REPLY_WINDOW_ELAPSED;
+                break;
+            }
+
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                passiveDeadline - now);
+            const int timeoutMs = remaining.count() < 1
+                ? 1 : static_cast<int>(remaining.count());
+            input.fill(0u);
+            const int bytesRead = device.Read(input.data(), input.size(), timeoutMs);
+            const auto responseReceivedAt = std::chrono::steady_clock::now();
+            if(bytesRead > 0 && responseReceivedAt > passiveDeadline)
+                capture.lateObservationWindowOverrun = 1u;
+            if(bytesRead == 0)
+                continue;
+            if(bytesRead < 0)
+            {
+                ++capture.lateObservationReadErrorCount;
+                capture.lateObservationStatus = DP104_LATE_REPLY_READ_ERROR;
+                break;
+            }
+            if(bytesRead != kHidInputReportBytes)
+            {
+                ++capture.lateObservationShortReadCount;
+                capture.lateObservationStatus = DP104_LATE_REPLY_SHORT_READ;
+                break;
+            }
+
+            if(input[0] == DP104_COMMAND && input[1] == request[1] &&
+               input[2] == request[2])
+            {
+                capture.lateResponseHeaderMatched = 1u;
+                capture.lateResponseDeviceStatus = input[3];
+                capture.lateAckSeen = input[3] == DP104_OK ? 1u : 0u;
+                capture.lateResponseElapsedMs = ExchangeElapsedMilliseconds(exchangeStarted);
+                capture.lateResponseDeadlineDeltaUs =
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        responseReceivedAt - originalDeadline).count();
+                capture.lateResponseBeforeDeadline = responseReceivedAt < originalDeadline
+                    ? 1u : 0u;
+                std::memcpy(capture.lateResponse, input.data(), DP104_REPORT_BYTES);
+                capture.lateObservationStatus = capture.lateObservationWindowOverrun
+                    ? DP104_LATE_REPLY_WINDOW_OVERRUN
+                    : DP104_LATE_REPLY_MATCHED_RESPONSE;
+                break;
+            }
+
+            if(capture.lateObservationForeignCount == 0u)
+                std::memcpy(capture.lateObservationForeignFirstReport, input.data(),
+                            DP104_REPORT_BYTES);
+            std::memcpy(capture.lateObservationForeignLastReport, input.data(),
+                        DP104_REPORT_BYTES);
+            ++capture.lateObservationForeignCount;
+        }
+    }
+
+    capture.lateObservationElapsedMs = ExchangeElapsedMilliseconds(observationStarted);
+}
+
 void RecordCaptureForeign(Dp104FailureCapture& capture,
                           size_t queryIndex,
                           const host::Report& report)
@@ -219,7 +342,7 @@ uint32_t ElapsedMilliseconds(
         std::chrono::steady_clock::now() - started).count());
 }
 
-DirectQueryResult DirectDiagnosticExchange(hid_device* device,
+DirectQueryResult DirectDiagnosticExchange(RawIoView device,
                                            const host::Report& request,
                                            Dp104FailureCapture& capture,
                                            size_t queryIndex,
@@ -241,7 +364,7 @@ DirectQueryResult DirectDiagnosticExchange(hid_device* device,
 
     output[0] = 0u;
     std::memcpy(&output[1], request.data(), DP104_REPORT_BYTES);
-    if(device == nullptr || hid_write(device, output.data(), output.size()) !=
+    if(!device.IsOpen() || device.Write(output.data(), output.size()) !=
                              kHidOutputReportBytes)
     {
         result.status = DP104_CAPTURE_QUERY_WRITE_ERROR;
@@ -264,7 +387,7 @@ DirectQueryResult DirectDiagnosticExchange(hid_device* device,
             const int timeoutMs = remaining.count() < 1
                 ? 1 : static_cast<int>(remaining.count());
             input.fill(0u);
-            const int bytesRead = hid_read_timeout(device, input.data(), input.size(), timeoutMs);
+            const int bytesRead = device.Read(input.data(), input.size(), timeoutMs);
             result.bytesRead = bytesRead;
             if(bytesRead < 0)
             {
@@ -426,12 +549,13 @@ void MarkF5Success(Dp104FailureCapture& capture, uint16_t offset,
     ++capture.f5PagesSucceeded;
 }
 
-void CaptureFailure(hid_device* device, const host::Report& request,
+void CaptureFailure(RawIoView device, const host::Report& request,
                     uint32_t reason, int bytesRead,
-                    const OriginalForeignSummary& foreign)
+                    const OriginalForeignSummary& foreign,
+                    const std::chrono::steady_clock::time_point& exchangeStarted,
+                    const std::chrono::steady_clock::time_point& originalDeadline)
 {
     Dp104FailureCapture& capture = g_dp104FailureCapture;
-    uint32_t expected = DP104_CAPTURE_ARMED;
     if(request[0] != DP104_COMMAND || request[1] < DP104_OP_BEGIN ||
        request[1] > DP104_OP_COMMIT ||
        !(reason == DP104_RUNTIME_FAILURE_READ ||
@@ -439,7 +563,11 @@ void CaptureFailure(hid_device* device, const host::Report& request,
          reason == DP104_RUNTIME_FAILURE_SHORT_READ ||
          reason == DP104_RUNTIME_FAILURE_LATE ||
          reason == DP104_RUNTIME_FAILURE_MISMATCH_TIMEOUT) ||
-       !capture.state.compare_exchange_strong(expected, DP104_CAPTURE_BUSY,
+       capture.state.load(std::memory_order_acquire) != DP104_CAPTURE_ARMED)
+        return;
+
+    uint32_t expected = DP104_CAPTURE_ARMED;
+    if(!capture.state.compare_exchange_strong(expected, DP104_CAPTURE_BUSY,
             std::memory_order_acq_rel, std::memory_order_acquire))
         return;
 
@@ -488,6 +616,10 @@ void CaptureFailure(hid_device* device, const host::Report& request,
         std::memcpy(capture.originalLateReport, foreign.lateReport.data(),
                     DP104_REPORT_BYTES);
     capture.state.store(DP104_CAPTURE_CAPTURING, std::memory_order_release);
+
+    /* Keep the original Exchange result/deadline fixed. This read-only window
+     * runs before the first F4 write and never retries the failed request. */
+    ObserveLateReply(device, request, exchangeStarted, originalDeadline);
 
     const uint8_t* diagnosticNonce = capture.nonce;
     bool fatal = false;
@@ -603,7 +735,7 @@ void CaptureFailure(hid_device* device, const host::Report& request,
                         std::memory_order_release);
 }
 
-void ArmFailureCapture(hid_device* device, const host::Report& request,
+void ArmFailureCapture(RawIoView device, const host::Report& request,
                        const host::Report& response)
 {
     Dp104FailureCapture& capture = g_dp104FailureCapture;
@@ -761,6 +893,11 @@ Dp104HidTransport::Dp104HidTransport(hid_device* device)
 {
 }
 
+Dp104HidTransport::Dp104HidTransport(std::unique_ptr<Dp104WindowsHidIo> device)
+    : device_(nullptr), windows_device_(std::move(device))
+{
+}
+
 Dp104HidTransport::~Dp104HidTransport()
 {
     Close();
@@ -776,7 +913,8 @@ bool Dp104HidTransport::Exchange(const host::Report& request, host::Report& resp
     OriginalForeignSummary originalForeign;
 #endif
     g_dp104RuntimeStatus.exchangeCount.fetch_add(1u, std::memory_order_relaxed);
-    if(device_ == nullptr)
+    const RawIoView device = {device_, windows_device_.get()};
+    if(!device.IsOpen())
     {
         RecordFailure(request, DP104_RUNTIME_FAILURE_CLOSED, 0, exchangeStarted);
         return false;
@@ -786,7 +924,7 @@ bool Dp104HidTransport::Exchange(const host::Report& request, host::Report& resp
     std::array<unsigned char, kHidInputReportBytes> input = {{0}};
     std::memcpy(&output[1], request.data(), DP104_REPORT_BYTES);
 
-    const int bytesWritten = hid_write(device_, output.data(), output.size());
+    const int bytesWritten = device.Write(output.data(), output.size());
     if(bytesWritten != kHidOutputReportBytes)
     {
         RecordFailure(request, DP104_RUNTIME_FAILURE_WRITE, 0, exchangeStarted);
@@ -806,7 +944,8 @@ bool Dp104HidTransport::Exchange(const host::Report& request, host::Report& resp
                 : DP104_RUNTIME_FAILURE_TIMEOUT;
             RecordFailure(request, reason, 0, exchangeStarted);
 #if defined(DP104_CAPTURE_FAILURE_DIAGNOSTICS) && DP104_CAPTURE_FAILURE_DIAGNOSTICS
-            CaptureFailure(device_, request, reason, 0, originalForeign);
+            CaptureFailure(device, request, reason, 0, originalForeign,
+                           exchangeStarted, deadline);
 #endif
             return false;
         }
@@ -816,7 +955,21 @@ bool Dp104HidTransport::Exchange(const host::Report& request, host::Report& resp
         const int timeoutMs = remaining.count() < 1
             ? 1
             : static_cast<int>(remaining.count());
-        const int bytesRead = hid_read_timeout(device_, input.data(), input.size(), timeoutMs);
+        const int bytesRead = device.Read(input.data(), input.size(), timeoutMs);
+#if DP104_CAPTURE_EMULATE_INCUMBENT_ZERO_READ
+        if(bytesRead == 0)
+        {
+            const uint32_t reason = sawMismatchedReport
+                ? DP104_RUNTIME_FAILURE_MISMATCH_TIMEOUT
+                : DP104_RUNTIME_FAILURE_TIMEOUT;
+            RecordFailure(request, reason, 0, exchangeStarted);
+#if defined(DP104_CAPTURE_FAILURE_DIAGNOSTICS) && DP104_CAPTURE_FAILURE_DIAGNOSTICS
+            CaptureFailure(device, request, reason, 0, originalForeign,
+                           exchangeStarted, deadline);
+#endif
+            return false;
+        }
+#endif
         if(bytesRead == 0)
             continue;
         if(bytesRead != kHidInputReportBytes)
@@ -825,12 +978,23 @@ bool Dp104HidTransport::Exchange(const host::Report& request, host::Report& resp
                 ? DP104_RUNTIME_FAILURE_SHORT_READ : DP104_RUNTIME_FAILURE_READ;
             RecordFailure(request, reason, bytesRead, exchangeStarted);
 #if defined(DP104_CAPTURE_FAILURE_DIAGNOSTICS) && DP104_CAPTURE_FAILURE_DIAGNOSTICS
-            CaptureFailure(device_, request, reason, bytesRead, originalForeign);
+            CaptureFailure(device, request, reason, bytesRead, originalForeign,
+                           exchangeStarted, deadline);
 #endif
             return false;
         }
 
-        if(std::chrono::steady_clock::now() >= deadline)
+        const auto readReturnedAt = std::chrono::steady_clock::now();
+        const bool sameHeader = request[0] == DP104_COMMAND &&
+            input[0] == request[0] && input[1] == request[1] && input[2] == request[2];
+        const bool late = readReturnedAt >= deadline;
+        // A read already in flight may deliver a valid DATA or COMMIT ACK slightly
+        // after the deadline. Do not extend the wait or issue another read.
+        const bool isFrameAck = request[1] == DP104_OP_DATA || request[1] == DP104_OP_COMMIT;
+        const bool usableLateFrameAck = late && readReturnedAt < deadline + kLateFrameAckGrace &&
+            !sawMismatchedReport && sameHeader && isFrameAck &&
+            std::all_of(input.begin() + 3, input.end(), [](unsigned char byte) { return byte == 0u; });
+        if(late && !usableLateFrameAck)
         {
 #if defined(DP104_CAPTURE_FAILURE_DIAGNOSTICS) && DP104_CAPTURE_FAILURE_DIAGNOSTICS
             std::memcpy(originalForeign.lateReport.data(), input.data(), DP104_REPORT_BYTES);
@@ -838,14 +1002,13 @@ bool Dp104HidTransport::Exchange(const host::Report& request, host::Report& resp
 #endif
             RecordFailure(request, DP104_RUNTIME_FAILURE_LATE, bytesRead, exchangeStarted);
 #if defined(DP104_CAPTURE_FAILURE_DIAGNOSTICS) && DP104_CAPTURE_FAILURE_DIAGNOSTICS
-            CaptureFailure(device_, request, DP104_RUNTIME_FAILURE_LATE,
-                           bytesRead, originalForeign);
+            CaptureFailure(device, request, DP104_RUNTIME_FAILURE_LATE,
+                           bytesRead, originalForeign, exchangeStarted, deadline);
 #endif
             return false;
         }
 
-        if(input[0] != DP104_COMMAND || request[0] != DP104_COMMAND ||
-           input[1] != request[1] || input[2] != request[2])
+        if(!sameHeader)
         {
             sawMismatchedReport = true;
 #if defined(DP104_CAPTURE_FAILURE_DIAGNOSTICS) && DP104_CAPTURE_FAILURE_DIAGNOSTICS
@@ -856,6 +1019,8 @@ bool Dp104HidTransport::Exchange(const host::Report& request, host::Report& resp
             continue;
         }
 
+        if(usableLateFrameAck && request[1] == DP104_OP_DATA)
+            g_dp104LateDataAckCount.fetch_add(1u, std::memory_order_relaxed);
         std::memcpy(response.data(), input.data(), DP104_REPORT_BYTES);
         if(input[3] != DP104_OK)
         {
@@ -869,7 +1034,7 @@ bool Dp104HidTransport::Exchange(const host::Report& request, host::Report& resp
             g_dp104RuntimeStatus.exchangeSuccesses.fetch_add(1u, std::memory_order_relaxed);
 #if defined(DP104_CAPTURE_FAILURE_DIAGNOSTICS) && DP104_CAPTURE_FAILURE_DIAGNOSTICS
             if(request[1] == DP104_OP_CAPS)
-                ArmFailureCapture(device_, request, response);
+                ArmFailureCapture(device, request, response);
 #endif
         }
         return true;
@@ -879,13 +1044,24 @@ bool Dp104HidTransport::Exchange(const host::Report& request, host::Report& resp
 bool Dp104HidTransport::IsOpen() const
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    return device_ != nullptr;
+    return RawIoView{device_, windows_device_.get()}.IsOpen();
+}
+
+std::string Dp104HidTransport::LastError() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return windows_device_ ? windows_device_->LastError() : std::string();
 }
 
 void Dp104HidTransport::Close()
 {
     ProtocolSession protocolSession;
     std::lock_guard<std::mutex> lock(mutex_);
+    if(windows_device_)
+    {
+        windows_device_->Close();
+        windows_device_.reset();
+    }
     if(device_ != nullptr)
     {
         hid_close(device_);
@@ -899,6 +1075,7 @@ void Dp104HidTransport::Close()
 extern "C"
 {
 DP104_RUNTIME_EXPORT dp104::openrgb::Dp104RuntimeStatus g_dp104RuntimeStatus;
+DP104_RUNTIME_EXPORT std::atomic<uint32_t> g_dp104LateDataAckCount{0u};
 }
 
 #if defined(DP104_CAPTURE_FAILURE_DIAGNOSTICS) && DP104_CAPTURE_FAILURE_DIAGNOSTICS

@@ -11,6 +11,7 @@ namespace
 const std::chrono::milliseconds kRefreshInterval(250);
 const std::chrono::milliseconds kRecoveryBackoff(250);
 const std::chrono::seconds kRecoveryWindow(10);
+const std::chrono::milliseconds kReopenDelay(DP104_LEASE_MS + 1000u);
 const unsigned kMaximumRecoveryFailures = 3u;
 /* DEVICE_TYPE_GPU in the pinned OpenRGB API; L-Connect exposes that category. */
 const int kLConnectCompatibilityDeviceType = 2;
@@ -19,9 +20,11 @@ const int kLConnectCompatibilityDeviceType = 2;
 RGBController_DP104::RGBController_DP104(
     std::unique_ptr<dp104::openrgb::Dp104HidTransport> transport,
     const std::string& firmwareVersion,
-    bool lconnectCompatibility)
+    bool lconnectCompatibility,
+    ReopenTransport reopenTransport)
     : transport_(std::move(transport)),
-      client_(*transport_),
+      client_(new dp104::host::Client(*transport_)),
+      reopenTransport_(std::move(reopenTransport)),
       lastSuccessfulFrame_(),
       recoveryWindowStarted_(),
       nextRecoveryAttempt_(),
@@ -32,6 +35,7 @@ RGBController_DP104::RGBController_DP104(
       haveFrame_(false),
       failed_(false),
       recovering_(false),
+      reopening_(false),
       lconnectCompatibility_(lconnectCompatibility),
       protocolReady_(false)
 {
@@ -59,7 +63,7 @@ RGBController_DP104::RGBController_DP104(
         dp104::openrgb::DP104_RUNTIME_RECOVERY_READY, std::memory_order_relaxed);
     {
         dp104::openrgb::Dp104HidTransport::ProtocolSession protocolSession;
-        if(client_.Connect())
+        if(client_->Connect())
         {
             try
             {
@@ -73,7 +77,7 @@ RGBController_DP104::RGBController_DP104(
             {
                 protocolReady_ = false;
                 g_dp104RuntimeStatus.protocolReady.store(0u, std::memory_order_relaxed);
-                client_.Disconnect();
+                client_->Disconnect();
             }
         }
     }
@@ -86,12 +90,15 @@ RGBController_DP104::~RGBController_DP104()
     std::lock_guard<std::mutex> ioLock(ioMutex_);
     protocolReady_ = false;
     g_dp104RuntimeStatus.protocolReady.store(0u, std::memory_order_relaxed);
-    client_.Disconnect();
+    if(client_)
+    {
+        client_->Disconnect();
+    }
 }
 
 bool RGBController_DP104::IsProtocolReady() const
 {
-    return protocolReady_.load() && client_.IsReady();
+    return protocolReady_.load();
 }
 
 void RGBController_DP104::SetupZones()
@@ -135,7 +142,7 @@ void RGBController_DP104::DeviceUpdateLEDs()
 {
     {
         std::lock_guard<std::mutex> refreshLock(refreshMutex_);
-        if((!protocolReady_.load() && !recovering_) || stopping_ || failed_ ||
+        if((!protocolReady_.load() && !recovering_ && !reopening_) || stopping_ || failed_ ||
            colors.size() != DP104_LED_COUNT)
         {
             return;
@@ -182,6 +189,35 @@ void RGBController_DP104::RefreshLoop()
     std::unique_lock<std::mutex> refreshLock(refreshMutex_);
     while(!stopping_ && !failed_)
     {
+        if(reopening_)
+        {
+            if(refreshCv_.wait_until(refreshLock, nextRecoveryAttempt_, [this]()
+            {
+                return stopping_;
+            }))
+            {
+                break;
+            }
+
+            refreshLock.unlock();
+            const bool reopened = ReopenHidSession();
+            refreshLock.lock();
+            const auto now = std::chrono::steady_clock::now();
+            if(reopened)
+            {
+                reopening_ = false;
+                recovering_ = true;
+                recoveryFailures_ = 0u;
+                recoveryWindowStarted_ = now;
+                nextRecoveryAttempt_ = now;
+            }
+            else
+            {
+                nextRecoveryAttempt_ = now + kReopenDelay;
+            }
+            continue;
+        }
+
         if(recovering_)
         {
             refreshCv_.wait_until(refreshLock, nextRecoveryAttempt_, [this]()
@@ -198,16 +234,8 @@ void RGBController_DP104::RefreshLoop()
             if(recoveryFailures_ >= kMaximumRecoveryFailures ||
                attemptStarted - recoveryWindowStarted_ >= kRecoveryWindow)
             {
-                failed_ = true;
-                recovering_ = false;
-                haveFrame_ = false;
-                protocolReady_ = false;
-                g_dp104RuntimeStatus.protocolReady.store(0u, std::memory_order_relaxed);
-                g_dp104RuntimeStatus.recoveryState.store(
-                    dp104::openrgb::DP104_RUNTIME_RECOVERY_TERMINAL,
-                    std::memory_order_relaxed);
-                refreshCv_.notify_all();
-                break;
+                FinishRecovery(attemptStarted);
+                continue;
             }
 
             const std::chrono::steady_clock::time_point recoveryWindowStarted =
@@ -235,7 +263,7 @@ void RGBController_DP104::RefreshLoop()
                     recoveryAttemptCounted = true;
                     {
                         std::lock_guard<std::mutex> ioLock(ioMutex_);
-                        connected = client_.Connect();
+                        connected = client_->Connect();
                     }
 
                     if(connected)
@@ -266,7 +294,7 @@ void RGBController_DP104::RefreshLoop()
                                 g_dp104RuntimeStatus.framesStarted.fetch_add(
                                     1u, std::memory_order_relaxed);
                                 std::lock_guard<std::mutex> ioLock(ioMutex_);
-                                sent = client_.SetFrame(frameToSend);
+                                sent = client_->SetFrame(frameToSend);
                                 if(sent)
                                 {
                                     g_dp104RuntimeStatus.framesCommitted.fetch_add(
@@ -297,16 +325,8 @@ void RGBController_DP104::RefreshLoop()
                     g_dp104RuntimeStatus.recoveryFailures.fetch_add(
                         1u, std::memory_order_relaxed);
                 }
-                failed_ = true;
-                recovering_ = false;
-                haveFrame_ = false;
-                protocolReady_ = false;
-                g_dp104RuntimeStatus.protocolReady.store(0u, std::memory_order_relaxed);
-                g_dp104RuntimeStatus.recoveryState.store(
-                    dp104::openrgb::DP104_RUNTIME_RECOVERY_TERMINAL,
-                    std::memory_order_relaxed);
-                refreshCv_.notify_all();
-                break;
+                FinishRecovery(std::chrono::steady_clock::now());
+                continue;
             }
 
             if(sent)
@@ -334,14 +354,8 @@ void RGBController_DP104::RefreshLoop()
             if(recoveryFailures_ >= kMaximumRecoveryFailures ||
                failedAt - recoveryWindowStarted_ >= kRecoveryWindow)
             {
-                failed_ = true;
-                recovering_ = false;
-                haveFrame_ = false;
-                g_dp104RuntimeStatus.recoveryState.store(
-                    dp104::openrgb::DP104_RUNTIME_RECOVERY_TERMINAL,
-                    std::memory_order_relaxed);
-                refreshCv_.notify_all();
-                break;
+                FinishRecovery(failedAt);
+                continue;
             }
 
             nextRecoveryAttempt_ = failedAt + kRecoveryBackoff;
@@ -391,12 +405,12 @@ void RGBController_DP104::RefreshLoop()
         {
             dp104::openrgb::Dp104HidTransport::ProtocolSession protocolSession;
             std::lock_guard<std::mutex> ioLock(ioMutex_);
-            if(protocolReady_.load() && client_.IsReady())
+            if(protocolReady_.load() && client_->IsReady())
             {
                 attempted = true;
                 g_dp104RuntimeStatus.framesStarted.fetch_add(1u,
                                                               std::memory_order_relaxed);
-                sent = client_.SetFrame(frameToSend);
+                sent = client_->SetFrame(frameToSend);
             }
         }
 
@@ -424,6 +438,65 @@ void RGBController_DP104::RefreshLoop()
         }
         sentGeneration_ = sendingGeneration;
         lastSuccessfulFrame_ = std::chrono::steady_clock::now();
+    }
+}
+
+/* Called with refreshMutex_ held. Keep only the newest frame while unplugged. */
+void RGBController_DP104::FinishRecovery(std::chrono::steady_clock::time_point now)
+{
+    recovering_ = false;
+    protocolReady_ = false;
+    g_dp104RuntimeStatus.protocolReady.store(0u, std::memory_order_relaxed);
+    if(reopenTransport_)
+    {
+        reopening_ = true;
+        nextRecoveryAttempt_ = now + kReopenDelay;
+        g_dp104RuntimeStatus.recoveryState.store(
+            dp104::openrgb::DP104_RUNTIME_RECOVERY_WAITING,
+            std::memory_order_relaxed);
+        return;
+    }
+    failed_ = true;
+    haveFrame_ = false;
+    g_dp104RuntimeStatus.recoveryState.store(
+        dp104::openrgb::DP104_RUNTIME_RECOVERY_TERMINAL,
+        std::memory_order_relaxed);
+    refreshCv_.notify_all();
+}
+
+bool RGBController_DP104::ReopenHidSession()
+{
+    dp104::openrgb::Dp104HidTransport::ProtocolSession protocolSession;
+    std::lock_guard<std::mutex> ioLock(ioMutex_);
+    if(transport_)
+    {
+        /* The device's old lease has expired by now. Closing first keeps
+         * the retired client from sending RELEASE through the new handle. */
+        transport_->Close();
+        client_.reset();
+        transport_.reset();
+    }
+
+    try
+    {
+        auto transport = reopenTransport_();
+        if(!transport)
+        {
+            return false;
+        }
+        auto client = std::make_unique<dp104::host::Client>(*transport);
+        if(!client->Connect())
+        {
+            return false;
+        }
+        transport_ = std::move(transport);
+        client_ = std::move(client);
+        return true;
+    }
+    catch(...)
+    {
+        /* A failed open leaves the controller waiting for the same path. */
+        return false;
     }
 }
 

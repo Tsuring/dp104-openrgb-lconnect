@@ -12,10 +12,11 @@ namespace openrgb
 {
 
 constexpr uint32_t DP104_FAILURE_CAPTURE_MAGIC = 0x44464331u; /* DFC1 */
-constexpr uint32_t DP104_FAILURE_CAPTURE_SCHEMA = 1u;
+constexpr uint32_t DP104_FAILURE_CAPTURE_SCHEMA = 2u;
 constexpr size_t DP104_FAILURE_CAPTURE_F5_BYTES = 2112u;
 constexpr size_t DP104_FAILURE_CAPTURE_F5_PAGES = 132u;
 constexpr size_t DP104_FAILURE_CAPTURE_F5_BITMAP_BYTES = 17u;
+constexpr uint32_t DP104_LATE_REPLY_OBSERVATION_MS = 500u;
 
 enum Dp104FailureCaptureState : uint32_t
 {
@@ -72,6 +73,16 @@ enum Dp104CaptureRuntimeCounterIndex : size_t
     DP104_CAPTURE_RUNTIME_COUNTER_COUNT = 12u
 };
 
+enum Dp104LateReplyObservationStatus : uint32_t
+{
+    DP104_LATE_REPLY_NOT_ATTEMPTED = 0u,
+    DP104_LATE_REPLY_WINDOW_ELAPSED = 1u,
+    DP104_LATE_REPLY_MATCHED_RESPONSE = 2u,
+    DP104_LATE_REPLY_SHORT_READ = 3u,
+    DP104_LATE_REPLY_READ_ERROR = 4u,
+    DP104_LATE_REPLY_WINDOW_OVERRUN = 5u
+};
+
 /* Fixed, read-only-from-outside ABI. Only state is atomic; state transitions
  * publish the surrounding POD fields. Readers must acquire-load state and
  * only consume the slot in ARMED, COMPLETE, PARTIAL, or DISABLED states. */
@@ -126,6 +137,25 @@ struct Dp104FailureCapture
     uint32_t diagnosticQueriesMatched;
     uint32_t foreignDrainLimitHits;
     uint32_t nextDiagnosticTransaction;
+
+    /* Schema 2 appends passive late-reply evidence after the schema-1 prefix.
+     * A matching response header is distinct from a successful status-0 ACK. */
+    uint32_t lateObservationRequestedMs;
+    uint32_t lateObservationElapsedMs;
+    uint32_t lateObservationStatus;
+    uint32_t lateObservationWindowOverrun;
+    uint32_t lateResponseHeaderMatched;
+    uint32_t lateAckSeen;
+    uint32_t lateResponseElapsedMs;
+    uint32_t lateResponseDeviceStatus;
+    uint32_t lateResponseBeforeDeadline;
+    int64_t lateResponseDeadlineDeltaUs;
+    uint32_t lateObservationShortReadCount;
+    uint32_t lateObservationReadErrorCount;
+    uint32_t lateObservationForeignCount;
+    uint8_t lateResponse[32];
+    uint8_t lateObservationForeignFirstReport[32];
+    uint8_t lateObservationForeignLastReport[32];
 };
 
 static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t),
@@ -160,7 +190,39 @@ static_assert(offsetof(Dp104FailureCapture, foreignFirstReport) == 2748u,
               "failure capture first foreign report offset changed");
 static_assert(offsetof(Dp104FailureCapture, nextDiagnosticTransaction) == 2824u,
               "failure capture next transaction offset changed");
-static_assert(sizeof(Dp104FailureCapture) == 2828u,
+static_assert(offsetof(Dp104FailureCapture, lateObservationRequestedMs) == 2828u,
+              "late observation request offset changed");
+static_assert(offsetof(Dp104FailureCapture, lateObservationElapsedMs) == 2832u,
+              "late observation elapsed offset changed");
+static_assert(offsetof(Dp104FailureCapture, lateObservationStatus) == 2836u,
+              "late observation status offset changed");
+static_assert(offsetof(Dp104FailureCapture, lateObservationWindowOverrun) == 2840u,
+              "late observation overrun offset changed");
+static_assert(offsetof(Dp104FailureCapture, lateResponseHeaderMatched) == 2844u,
+              "late response match offset changed");
+static_assert(offsetof(Dp104FailureCapture, lateAckSeen) == 2848u,
+              "late ACK offset changed");
+static_assert(offsetof(Dp104FailureCapture, lateResponseElapsedMs) == 2852u,
+              "late response elapsed offset changed");
+static_assert(offsetof(Dp104FailureCapture, lateResponseDeviceStatus) == 2856u,
+              "late response device status offset changed");
+static_assert(offsetof(Dp104FailureCapture, lateResponseBeforeDeadline) == 2860u,
+              "late response before-deadline offset changed");
+static_assert(offsetof(Dp104FailureCapture, lateResponseDeadlineDeltaUs) == 2864u,
+              "late response deadline delta offset changed");
+static_assert(offsetof(Dp104FailureCapture, lateObservationShortReadCount) == 2872u,
+              "late observation short read offset changed");
+static_assert(offsetof(Dp104FailureCapture, lateObservationReadErrorCount) == 2876u,
+              "late observation read error offset changed");
+static_assert(offsetof(Dp104FailureCapture, lateObservationForeignCount) == 2880u,
+              "late observation foreign count offset changed");
+static_assert(offsetof(Dp104FailureCapture, lateResponse) == 2884u,
+              "late response payload offset changed");
+static_assert(offsetof(Dp104FailureCapture, lateObservationForeignFirstReport) == 2916u,
+              "late foreign first report offset changed");
+static_assert(offsetof(Dp104FailureCapture, lateObservationForeignLastReport) == 2948u,
+              "late foreign last report offset changed");
+static_assert(sizeof(Dp104FailureCapture) == 2984u,
               "failure capture ABI size changed");
 
 } // namespace openrgb

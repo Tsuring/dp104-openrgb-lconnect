@@ -7,6 +7,17 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 enable_testing()
 
+# DP104 owns Windows overlapped I/O independently of other HID controllers.
+# The injected backend exercises cancellation/lifetime rules without hardware.
+add_library(dp104_windows_hid_io STATIC src/openrgb/Dp104WindowsHidIo.cpp)
+target_include_directories(dp104_windows_hid_io PUBLIC src/openrgb)
+if(WIN32)
+    target_link_libraries(dp104_windows_hid_io PRIVATE hid)
+endif()
+add_executable(test_windows_hid_io tests/test_windows_hid_io.cpp)
+target_link_libraries(test_windows_hid_io PRIVATE dp104_windows_hid_io)
+add_test(NAME windows_hid_io_lifetime COMMAND test_windows_hid_io)
+
 add_library(dp104_receiver STATIC src/firmware/dp104_receiver.c)
 target_include_directories(dp104_receiver PUBLIC include src/firmware)
 add_library(dp104_initdata STATIC src/firmware/dp104_initdata.c)
@@ -80,7 +91,7 @@ if(DP104_OPENRGB_SOURCE)
         src/openrgb/Dp104HidTransport.cpp
         src/openrgb/RGBController_DP104.cpp
         src/openrgb/Dp104ControllerDetect.cpp)
-    target_link_libraries(dp104_openrgb_adapter PRIVATE dp104_host)
+    target_link_libraries(dp104_openrgb_adapter PRIVATE dp104_host dp104_windows_hid_io)
     target_include_directories(dp104_openrgb_adapter PRIVATE
         src/openrgb "${DP104_OPENRGB_SOURCE}"
         "${DP104_OPENRGB_SOURCE}/RGBController"
@@ -121,6 +132,20 @@ if(DP104_OPENRGB_SOURCE)
     target_compile_definitions(test_failure_capture PRIVATE
         DP104_TEST_OPENRGB_HID=1 DP104_CAPTURE_FAILURE_DIAGNOSTICS=1)
     add_test(NAME failure_capture_diagnostics COMMAND test_failure_capture)
+    add_executable(test_failure_capture_incumbent tests/test_failure_capture.cpp
+        src/openrgb/Dp104HidTransport.cpp)
+    target_link_libraries(test_failure_capture_incumbent PRIVATE dp104_host)
+    target_include_directories(test_failure_capture_incumbent PRIVATE
+        src/openrgb "${DP104_HIDAPI_INCLUDE}")
+    target_compile_definitions(test_failure_capture_incumbent PRIVATE
+        DP104_TEST_OPENRGB_HID=1 DP104_CAPTURE_FAILURE_DIAGNOSTICS=1
+        DP104_CAPTURE_EMULATE_INCUMBENT_ZERO_READ=1)
+    add_test(NAME failure_capture_incumbent_zero_emulation
+        COMMAND test_failure_capture_incumbent)
+    foreach(target test_host_hid test_controller test_failure_capture_default
+                   test_failure_capture test_failure_capture_incumbent)
+        target_link_libraries(${target} PRIVATE dp104_windows_hid_io)
+    endforeach()
     if(MSVC)
         target_compile_definitions(dp104_openrgb_adapter PRIVATE NOMINMAX)
         target_compile_options(dp104_openrgb_adapter PRIVATE /W4)
@@ -148,6 +173,8 @@ if(Python3_Interpreter_FOUND)
 endif()
 
 if(MSVC)
+    target_compile_options(dp104_windows_hid_io PRIVATE /W4 /WX)
+    target_compile_options(test_windows_hid_io PRIVATE /W4 /WX)
     foreach(target test_calibration test_plc_target test_master_target test_dma_rx)
         target_compile_options(${target} PRIVATE /W4 /WX)
     endforeach()
@@ -170,6 +197,8 @@ if(MSVC)
         target_compile_options(test_failure_capture PRIVATE /W4 /WX)
     endif()
 else()
+    target_compile_options(dp104_windows_hid_io PRIVATE -Wall -Wextra -Werror -pedantic)
+    target_compile_options(test_windows_hid_io PRIVATE -Wall -Wextra -Werror -pedantic)
     foreach(target test_calibration test_plc_target test_master_target test_dma_rx)
         target_compile_options(${target} PRIVATE -Wall -Wextra -Werror -pedantic)
     endforeach()

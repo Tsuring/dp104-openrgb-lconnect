@@ -70,6 +70,7 @@ struct HidStubState
     std::vector<unsigned char> lastWrite;
     std::array<unsigned char, DP104_REPORT_BYTES> readData;
     std::vector<Report> queuedReports;
+    std::vector<unsigned> queuedReadDelaysMs;
     std::vector<int> readTimeouts;
     std::vector<Report> writes;
 };
@@ -176,6 +177,7 @@ Report MakeCaps(uint8_t transaction)
     return response;
 }
 
+#ifdef DP104_TEST_OPENRGB_HID
 Report MakeAck(uint8_t operation, uint8_t transaction, uint8_t status = DP104_OK)
 {
     Report response = {};
@@ -185,6 +187,7 @@ Report MakeAck(uint8_t operation, uint8_t transaction, uint8_t status = DP104_OK
     response[3] = status;
     return response;
 }
+#endif
 
 enum class Fault
 {
@@ -674,6 +677,80 @@ void TestZeroByteReadBeforeDeadlineKeepsWaitingForAck()
     CHECK(g_hidStub.closeCalls == 1);
 }
 
+void TestLateFrameAckCompletesFrameWithoutRelease(bool delayCommit)
+{
+    hid_device_ device = {13};
+    ResetHidStub();
+    ResetRuntimeStatusCounters();
+    g_dp104LateDataAckCount.store(0u, std::memory_order_relaxed);
+    g_hidStub.queuedReports.push_back(MakeCaps(1));
+    g_hidStub.queuedReports.push_back(MakeAck(DP104_OP_BEGIN, 2));
+    for(unsigned chunk = 0; chunk < DP104_LED_COUNT / DP104_CHUNK_LEDS; ++chunk)
+        g_hidStub.queuedReports.push_back(MakeAck(DP104_OP_DATA, 2));
+    g_hidStub.queuedReports.push_back(MakeAck(DP104_OP_COMMIT, 2));
+    g_hidStub.queuedReports.push_back(MakeAck(DP104_OP_RELEASE, 3));
+    // Delay the already pending read for the selected operation.
+    g_hidStub.queuedReadDelaysMs.assign(16u, 0u);
+    g_hidStub.queuedReadDelaysMs[delayCommit ? 15u : 2u] = delayCommit ? 140u : 130u;
+
+    dp104::openrgb::Dp104HidTransport transport(&device);
+    Client client(transport, 1);
+    CHECK(client.Connect());
+    const bool sent = client.SetFrame(MakeFrame());
+    if(!sent)
+        std::fprintf(stderr, "late ACK test: commit=%d failedOp=%u reason=%u elapsedMs=%u\n",
+                     int(delayCommit), g_dp104RuntimeStatus.firstFailureOp.load(),
+                     g_dp104RuntimeStatus.firstFailureReason.load(),
+                     g_dp104RuntimeStatus.firstFailureElapsedMs.load());
+    CHECK(sent);
+    CHECK(client.IsReady());
+    CHECK(g_hidStub.writeCalls == 16);
+    CHECK(g_hidStub.readCalls == 16);
+    CHECK(g_hidStub.writes.back()[1] == DP104_OP_COMMIT);
+    CHECK(g_hidStub.readTimeouts[delayCommit ? 15u : 2u] <= 100);
+    CHECK(g_dp104LateDataAckCount.load(std::memory_order_relaxed) == (delayCommit ? 0u : 1u));
+    CHECK(g_dp104RuntimeStatus.exchangeFailures.load(std::memory_order_relaxed) == 0u);
+    CHECK(client.Disconnect());
+}
+
+void TestLateDataAckRejectsForeignMalformedAndOverBudgetReplies()
+{
+    const Report request = MakeAck(DP104_OP_DATA, 0x14u);
+    const auto rejects = [&](const Report& sent, const Report& reply, unsigned delayMs)
+    {
+        hid_device_ device = {14};
+        ResetHidStub();
+        ResetRuntimeStatusCounters();
+        g_dp104LateDataAckCount.store(0u, std::memory_order_relaxed);
+        g_hidStub.queuedReports.push_back(reply);
+        g_hidStub.queuedReadDelaysMs.push_back(delayMs);
+        dp104::openrgb::Dp104HidTransport transport(&device);
+        Report response = {};
+        CHECK(!transport.Exchange(sent, response));
+        CHECK(g_hidStub.readCalls == 1);
+        CHECK(g_hidStub.writeCalls == 1);
+        CHECK(g_dp104LateDataAckCount.load(std::memory_order_relaxed) == 0u);
+        CHECK(g_dp104RuntimeStatus.lastFailureReason.load(std::memory_order_relaxed) ==
+              dp104::openrgb::DP104_RUNTIME_FAILURE_LATE);
+    };
+
+    rejects(request, MakeAck(DP104_OP_DATA, 0x15u), 120u);
+    rejects(request, MakeAck(DP104_OP_DATA, 0x14u, DP104_BAD_STATE), 120u);
+    Report malformed = request;
+    malformed.back() = 1u;
+    rejects(request, malformed, 120u);
+    rejects(request, request, 170u);
+    const Report commit = MakeAck(DP104_OP_COMMIT, 0x14u);
+    rejects(commit, MakeAck(DP104_OP_COMMIT, 0x15u), 120u);
+    rejects(commit, MakeAck(DP104_OP_COMMIT, 0x14u, DP104_BAD_STATE), 120u);
+    Report malformedCommit = commit;
+    malformedCommit.back() = 1u;
+    rejects(commit, malformedCommit, 120u);
+    rejects(commit, commit, 170u);
+    const Report release = MakeAck(DP104_OP_RELEASE, 0x14u);
+    rejects(release, release, 120u);
+}
+
 void TestRuntimeStatusExportLatchesFirstAndLastFailures()
 {
     hid_device_ device = {12};
@@ -1087,6 +1164,7 @@ int HID_API_CALL hid_read_timeout(hid_device* device,
     }
     int readResult = -1;
     bool hasQueuedReport = false;
+    unsigned queuedDelayMs = 0;
     Report queued = {};
     std::array<unsigned char, DP104_REPORT_BYTES> readData = {{0}};
     bool waitOnEmptyRead = false;
@@ -1103,7 +1181,10 @@ int HID_API_CALL hid_read_timeout(hid_device* device,
             }
             else
             {
-                queued = g_hidStub.queuedReports[g_hidStub.nextQueuedReport++];
+                const std::size_t index = g_hidStub.nextQueuedReport++;
+                queued = g_hidStub.queuedReports[index];
+                if(index < g_hidStub.queuedReadDelaysMs.size())
+                    queuedDelayMs = g_hidStub.queuedReadDelaysMs[index];
                 hasQueuedReport = true;
                 readResult = DP104_REPORT_BYTES;
             }
@@ -1118,6 +1199,16 @@ int HID_API_CALL hid_read_timeout(hid_device* device,
 
     if(hasQueuedReport)
     {
+        if(queuedDelayMs != 0u)
+        {
+            // Windows sleep granularity can move a 140 ms fixture past 150 ms.
+            const auto target = std::chrono::steady_clock::now() +
+                                std::chrono::milliseconds(queuedDelayMs);
+            if(queuedDelayMs > 25u)
+                std::this_thread::sleep_until(target - std::chrono::milliseconds(25));
+            while(std::chrono::steady_clock::now() < target)
+                std::this_thread::yield();
+        }
         const size_t bytesToCopy = std::min(length, queued.size());
         std::memcpy(data, queued.data(), bytesToCopy);
     }
@@ -1158,6 +1249,9 @@ int main()
     TestNativeHidTransportSkipsForeignReports();
     TestNativeHidTransportNoMatchTimesOutWithoutResend();
     TestZeroByteReadBeforeDeadlineKeepsWaitingForAck();
+    TestLateFrameAckCompletesFrameWithoutRelease(false);
+    TestLateFrameAckCompletesFrameWithoutRelease(true);
+    TestLateDataAckRejectsForeignMalformedAndOverBudgetReplies();
     TestRuntimeStatusExportLatchesFirstAndLastFailures();
     TestMatchingHidErrorStatusFailsClient();
     TestNativeHidTransportPassesCapsAndStockPayloads();

@@ -2,6 +2,8 @@
 
 #include "Dp104PhysicalLayout.h"
 #include "Dp104RuntimeStatus.h"
+#include "Dp104DeferredDetection.h"
+#include "Dp104StartupRetry.h"
 
 #include "dp104_receiver.h"
 
@@ -93,6 +95,7 @@ struct FakeHidContext
     bool releaseBlockedRead;
     bool awaitingRead;
     bool closed;
+    bool unplugged = false;
     unsigned writesAfterClose;
     unsigned overlappingExchanges;
     unsigned closesWithReadPending;
@@ -580,6 +583,86 @@ void TestRecoveryFailuresStopAfterThreeAttemptsAcrossCapsAndFrames()
     CHECK(context.events.back() == kCloseEvent);
 }
 
+void TestUnpluggedKeyboardReopensAndSendsLatestFrame()
+{
+    using dp104::openrgb::Dp104HidTransport;
+    FakeHidContext oldContext;
+    FakeHidContext newContext;
+    hid_device_ oldDevice = {&oldContext};
+    hid_device_ newDevice = {&newContext};
+    std::atomic<uint32_t> reopenAttempts{0u};
+    std::atomic<bool> devicePresent{false};
+    std::atomic<bool> oldHandleClosedBeforeReopen{false};
+    const auto failuresBefore =
+        g_dp104RuntimeStatus.recoveryFailures.load(std::memory_order_relaxed);
+
+    {
+        RGBController_DP104 controller(
+            std::make_unique<Dp104HidTransport>(&oldDevice), "1.2.1", true,
+            [&]() -> std::unique_ptr<Dp104HidTransport>
+            {
+                {
+                    std::lock_guard<std::mutex> lock(oldContext.mutex);
+                    oldHandleClosedBeforeReopen.store(oldContext.closed);
+                }
+                const bool present = devicePresent.load();
+                reopenAttempts.fetch_add(1u);
+                if(!present)
+                {
+                    return nullptr;
+                }
+                return std::make_unique<Dp104HidTransport>(&newDevice);
+            });
+
+        FillFrame(controller, 7u);
+        controller.DeviceUpdateLEDs();
+        CHECK(WaitForPublished(oldContext, 1u, 1000u));
+        {
+            std::lock_guard<std::mutex> lock(oldContext.mutex);
+            oldContext.unplugged = true;
+        }
+        FillFrame(controller, 12u);
+        controller.DeviceUpdateLEDs();
+
+        CHECK(WaitForRuntimeWord(g_dp104RuntimeStatus.recoveryFailures,
+                                 failuresBefore + 3u, 2500u));
+        CHECK(WaitForRuntimeWord(reopenAttempts, 1u, 4000u));
+        CHECK(!controller.IsProtocolReady());
+        CHECK(oldHandleClosedBeforeReopen.load());
+
+        FillFrame(controller, 33u);
+        controller.DeviceUpdateLEDs();
+        FillFrame(controller, 46u);
+        controller.DeviceUpdateLEDs();
+        devicePresent.store(true);
+
+        CHECK(WaitForVisibleMatchesProjected(newContext, controller, 4000u));
+        CHECK(WaitForRuntimeWord(g_dp104RuntimeStatus.protocolReady, 1u, 1000u));
+        CHECK(controller.IsProtocolReady());
+        CHECK(reopenAttempts.load() == 2u);
+
+        FillFrame(controller, 51u);
+        controller.DeviceUpdateLEDs();
+        CHECK(WaitForVisibleMatchesProjected(newContext, controller, 1000u));
+        {
+            std::lock_guard<std::mutex> lock(newContext.mutex);
+            CHECK(CountOperation(newContext, DP104_OP_CAPS) == 1u);
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(oldContext.mutex);
+        CHECK(oldContext.published == 1u);
+        CHECK(oldContext.closesWithReadPending == 0u);
+        CHECK(oldContext.writesAfterClose == 0u);
+    }
+    {
+        std::lock_guard<std::mutex> lock(newContext.mutex);
+        CHECK(newContext.closed);
+        CHECK(CountOperation(newContext, DP104_OP_RELEASE) == 1u);
+    }
+}
+
 void TestRecoveryHardWindowExpiresAfterTenSeconds()
 {
     FakeHidContext context;
@@ -950,7 +1033,7 @@ int HID_API_CALL hid_write(hid_device* device, const unsigned char* data, size_t
         ++context.writesAfterClose;
         return -1;
     }
-    if(data[0] != 0 || data[1] != DP104_COMMAND)
+    if(context.unplugged || data[0] != 0 || data[1] != DP104_COMMAND)
     {
         return -1;
     }
@@ -1052,11 +1135,174 @@ void HID_API_CALL hid_close(hid_device* device)
 }
 }
 
+void TestDp104StartupRetrySucceedsAfterFirstFailure()
+{
+    using dp104::openrgb::Dp104StartupFailure;
+    unsigned attempts = 0u;
+    unsigned registrations = 0u;
+    std::vector<unsigned> delays;
+    std::vector<unsigned> failures;
+
+    const bool registered = dp104::openrgb::RunDp104StartupRetries(
+        true,
+        [&](unsigned attemptNumber)
+        {
+            ++attempts;
+            CHECK(registrations == 0u);
+            return attemptNumber == 1u
+                ? Dp104StartupFailure::ApplicationNotReady
+                : Dp104StartupFailure::None;
+        },
+        [&]() { ++registrations; },
+        [&](unsigned delayMs) { delays.push_back(delayMs); },
+        [&](unsigned attemptNumber, Dp104StartupFailure)
+        {
+            failures.push_back(attemptNumber);
+        });
+
+    CHECK(registered);
+    CHECK(attempts == 2u);
+    CHECK(registrations == 1u);
+    CHECK(failures.size() == 1u && failures[0] == 1u);
+    CHECK(delays.size() == 1u &&
+          delays[0] == dp104::openrgb::kDp104StartupRetryDelayMs);
+}
+
+void TestDp104DeferredDetectionQueuesCopiedPathAndDeduplicates()
+{
+    dp104::openrgb::Dp104DeferredDetectionQueue queue;
+    std::atomic<bool> detectionRequired(true);
+    queue.BeginDetectionPass();
+
+    char hidPath[] = "hid#DP104-interface-1";
+    CHECK(queue.EnqueuePath(hidPath));
+    hidPath[0] = 'X';
+    CHECK(!queue.EnqueuePath("hid#DP104-interface-1"));
+    CHECK(queue.PendingCount() == 1u);
+
+    unsigned opens = 0u;
+    std::vector<std::string> detectedPaths;
+    CHECK(opens == 0u);
+    CHECK(queue.Drain(detectionRequired, [&](const std::string& path)
+    {
+        ++opens;
+        detectedPaths.push_back(path);
+    }) == 1u);
+
+    CHECK(opens == 1u);
+    CHECK(detectedPaths.size() == 1u &&
+          detectedPaths[0] == "hid#DP104-interface-1");
+    CHECK(queue.PendingCount() == 0u);
+
+    CHECK(queue.Drain(detectionRequired, [&](const std::string&)
+    {
+        ++opens;
+    }) == 0u);
+    CHECK(opens == 1u);
+}
+
+void TestDp104DeferredDetectionResetAndCancellationDoNotOpen()
+{
+    dp104::openrgb::Dp104DeferredDetectionQueue queue;
+    std::atomic<bool> detectionRequired(false);
+
+    queue.BeginDetectionPass();
+    CHECK(queue.EnqueuePath("hid#stale"));
+    queue.BeginDetectionPass();
+    CHECK(queue.PendingCount() == 0u);
+
+    CHECK(queue.EnqueuePath("hid#cancelled"));
+    unsigned opens = 0u;
+    CHECK(queue.Drain(detectionRequired, [&](const std::string&)
+    {
+        ++opens;
+    }) == 0u);
+    CHECK(opens == 0u);
+    CHECK(queue.PendingCount() == 0u);
+
+    detectionRequired.store(true, std::memory_order_release);
+    CHECK(queue.EnqueuePath("hid#fresh"));
+    std::string detectedPath;
+    CHECK(queue.Drain(detectionRequired, [&](const std::string& path)
+    {
+        ++opens;
+        detectedPath = path;
+    }) == 1u);
+    CHECK(opens == 1u);
+    CHECK(detectedPath == "hid#fresh");
+}
+
+void TestDp104StartupRetryExhaustionDoesNotRegister()
+{
+    using dp104::openrgb::Dp104StartupFailure;
+    unsigned attempts = 0u;
+    unsigned registrations = 0u;
+    std::vector<unsigned> delays;
+    std::vector<unsigned> failures;
+
+    const bool registered = dp104::openrgb::RunDp104StartupRetries(
+        true,
+        [&](unsigned)
+        {
+            ++attempts;
+            return Dp104StartupFailure::Caps;
+        },
+        [&]() { ++registrations; },
+        [&](unsigned delayMs) { delays.push_back(delayMs); },
+        [&](unsigned attemptNumber, Dp104StartupFailure)
+        {
+            failures.push_back(attemptNumber);
+        });
+
+    CHECK(!registered);
+    CHECK(attempts == dp104::openrgb::kDp104StartupAttemptLimit);
+    CHECK(registrations == 0u);
+    CHECK(failures.size() == dp104::openrgb::kDp104StartupAttemptLimit);
+    CHECK(delays.size() == dp104::openrgb::kDp104StartupAttemptLimit - 1u);
+    if(delays.size() >= 2u)
+    {
+        CHECK(delays[0] == dp104::openrgb::kDp104StartupRetryDelayMs);
+        CHECK(delays[1] == dp104::openrgb::kDp104StartupRetryDelayMs);
+    }
+}
+
+void TestDp104StartupRetryRejectsMalformedConfigurationWithoutIo()
+{
+    using dp104::openrgb::Dp104StartupFailure;
+    unsigned attempts = 0u;
+    unsigned registrations = 0u;
+    unsigned delays = 0u;
+    unsigned failures = 0u;
+
+    const bool registered = dp104::openrgb::RunDp104StartupRetries(
+        false,
+        [&](unsigned)
+        {
+            ++attempts;
+            return Dp104StartupFailure::HidOpen;
+        },
+        [&]() { ++registrations; },
+        [&](unsigned) { ++delays; },
+        [&](unsigned, Dp104StartupFailure) { ++failures; });
+
+    CHECK(!registered);
+    CHECK(attempts == 0u);
+    CHECK(registrations == 0u);
+    CHECK(delays == 0u);
+    CHECK(failures == 0u);
+}
+
 int main()
 {
+    TestDp104StartupRetrySucceedsAfterFirstFailure();
+    TestDp104StartupRetryExhaustionDoesNotRegister();
+    TestDp104StartupRetryRejectsMalformedConfigurationWithoutIo();
+    TestDp104DeferredDetectionQueuesCopiedPathAndDeduplicates();
+    TestDp104DeferredDetectionResetAndCancellationDoNotOpen();
     TestNoInitialFrameRefreshAndDestructorOrdering();
     TestTransientFrameFailureRechecksCapsAndSendsLatestFrame();
     TestRecoveryFailuresStopAfterThreeAttemptsAcrossCapsAndFrames();
+    TestUnpluggedKeyboardReopensAndSendsLatestFrame();
     TestRecoveryHardWindowExpiresAfterTenSeconds();
     TestShutdownInterruptsRecoveryBackoff();
     TestLConnectCompatibilityTypeKeepsCapsGate();

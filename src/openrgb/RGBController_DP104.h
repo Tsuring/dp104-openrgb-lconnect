@@ -5,6 +5,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -16,9 +17,13 @@
 class RGBController_DP104 final : public RGBController
 {
 public:
+    using ReopenTransport = std::function<
+        std::unique_ptr<dp104::openrgb::Dp104HidTransport>()>;
+
     explicit RGBController_DP104(std::unique_ptr<dp104::openrgb::Dp104HidTransport> transport,
                                  const std::string& firmwareVersion = std::string(),
-                                 bool lconnectCompatibility = false);
+                                 bool lconnectCompatibility = false,
+                                 ReopenTransport reopenTransport = {});
     ~RGBController_DP104() override;
 
     RGBController_DP104(const RGBController_DP104&) = delete;
@@ -37,10 +42,13 @@ private:
     void RefreshLoop();
     void StopRefresh();
     void MarkFrameFailure();
+    void FinishRecovery(std::chrono::steady_clock::time_point now);
+    bool ReopenHidSession();
 
     /* Declaration order keeps the transport alive through Client destruction. */
     std::unique_ptr<dp104::openrgb::Dp104HidTransport> transport_;
-    dp104::host::Client client_;
+    std::unique_ptr<dp104::host::Client> client_;
+    ReopenTransport reopenTransport_;
     std::mutex ioMutex_;
     std::mutex refreshMutex_;
     std::condition_variable refreshCv_;
@@ -56,6 +64,7 @@ private:
     bool haveFrame_;
     bool failed_;
     bool recovering_;
+    bool reopening_;
     bool lconnectCompatibility_;
     std::atomic<bool> protocolReady_;
 };

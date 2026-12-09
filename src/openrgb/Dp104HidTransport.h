@@ -2,6 +2,8 @@
 #define DP104_HID_TRANSPORT_H
 
 #include <mutex>
+#include <memory>
+#include <string>
 
 #include <hidapi.h>
 
@@ -11,6 +13,8 @@ namespace dp104
 {
 namespace openrgb
 {
+
+class Dp104WindowsHidIo;
 
 /* Owns one already-opened HID interface. ITransport exposes only the 32-byte
  * protocol payload; this adapter adds/removes HID report ID zero. */
@@ -32,6 +36,7 @@ public:
     };
 
     explicit Dp104HidTransport(hid_device* device);
+    explicit Dp104HidTransport(std::unique_ptr<Dp104WindowsHidIo> device);
     ~Dp104HidTransport() override;
 
     Dp104HidTransport(const Dp104HidTransport&) = delete;
@@ -39,6 +44,7 @@ public:
 
     bool Exchange(const host::Report& request, host::Report& response) override;
     bool IsOpen() const;
+    std::string LastError() const;
     void Close();
 
 private:
@@ -46,6 +52,7 @@ private:
 
     mutable std::mutex mutex_;
     hid_device* device_;
+    std::unique_ptr<Dp104WindowsHidIo> windows_device_;
 };
 
 } // namespace openrgb

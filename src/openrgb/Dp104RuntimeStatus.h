@@ -113,6 +113,8 @@ static_assert(sizeof(Dp104RuntimeStatus) == 144u, "DP104 ABI size changed");
 extern "C"
 {
 extern DP104_RUNTIME_EXPORT dp104::openrgb::Dp104RuntimeStatus g_dp104RuntimeStatus;
+/* Valid late DATA acknowledgements accepted without widening the HID read budget. */
+extern DP104_RUNTIME_EXPORT std::atomic<uint32_t> g_dp104LateDataAckCount;
 }
 
 #endif
