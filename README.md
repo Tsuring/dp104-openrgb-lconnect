@@ -16,6 +16,7 @@ On December 9, 2026, a physical same-port reconnect restored Twinkle in the runn
 
 - A real HID detector that registers the keyboard only after an end-to-end PLC capability check.
 - Full 104-color frames with chunked transfer, CRC validation and atomic publication.
+- An optional [PLC ambient mirror](docs/ambient.md) that lights the area above the arrow keys from the same frames, without another host device or USB stream.
 - L-Connect compatibility mode with horizontal Wave projection based on key coordinates. Ordinary OpenRGB keyboard mode preserves individual LED index order.
 - A latest-frame mailbox that keeps keyboard I/O separate from other controllers.
 - Windows recovery after transient errors or a same-port USB reconnect, with fresh capability negotiation and streaming resuming from the newest frame.

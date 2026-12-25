@@ -1,0 +1,38 @@
+@ Keystone Thumb, linked at 0x0801ec1c. The key serializer has just
+@ cleared its dirty bit. r2 points one byte past the 104 GRB triplets.
+frame:
+    ldr     r3, state
+    ldrb    r1, [r3, #2]         @ previous ownership (reserved byte)
+    ldrb    r0, [r3]             @ override_active
+    ldrb    r4, [r3, #1]         @ diagnostic_active
+    bics    r0, r4
+    ldrb    r4, [r2, #8]         @ ambient enabled in bit zero
+    ands    r0, r4
+    strb    r0, [r3, #2]
+    beq     stock
+
+    ldrb    r4, [r2, #11]        @ current ambient brightness
+    sub     sp, #48              @ reuse 32 dead local bytes for 80 total
+    subs    r2, #75              @ 25 samples from physical slots 79..103
+    mov     r0, sp
+    movs    r1, #74
+scale:
+    ldrb    r3, [r2, r1]
+    muls    r3, r4
+    lsrs    r3, r3, #10
+    strb    r3, [r0, r1]
+    subs    r1, #1
+    bpl     scale
+    movs    r1, #25
+    bl      0x080184e4           @ encode synchronously, leaving stock RAM intact
+    add     sp, #48
+    b       done
+
+stock:
+    cbz     r1, done
+    bl      0x0800fbf4           @ restore the stock output once on handoff
+done:
+    add     sp, #32              @ clean frames enter directly here
+    pop     {r4, r5, r6, pc}
+state:
+    .word   0x2000ed64

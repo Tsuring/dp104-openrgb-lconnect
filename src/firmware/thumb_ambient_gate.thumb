@@ -1,0 +1,18 @@
+@ Keystone Thumb, linked at 0x0801cf56 in the reviewed circular-RX image.
+@ The existing key setter calls this predicate with its arguments saved.
+predicate:
+    ldr     r0, state
+    ldrb    r0, [r0]
+    bx      lr
+
+@ The stock ambient caller tail-calls this entry with r0 = buffer, r1 = count.
+@ Continue updating the stock effect in RAM while host frames own the output.
+gate:
+    ldr     r3, state
+    ldrb    r3, [r3, #2]
+    cbnz    r3, skip
+    b.w     0x080184e4
+skip:
+    bx      lr
+state:
+    .word   0x2000ed64
