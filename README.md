@@ -10,7 +10,7 @@ This is an experimental source project for a custom OpenRGB build and a matching
 
 **Current status:** the tested firmware pair includes circular PLC receive draining and a master UART FIFO correction. A seven-minute real L-Connect observation completed 8,067 additional frames without exchange failures, frame failures or recovery attempts. Typing, short idle/reuse and lighting-option changes were confirmed on the tested unit. Hours-long idle/reuse remains untested; this is experimental firmware, not a general stability guarantee.
 
-On December 9, 2026, a physical same-port reconnect restored Twinkle in the running OpenRGB process without an effect change or a manual reconnect in L-Connect. Boot-time discovery remains unverified.
+On December 9, 2026, a physical same-port reconnect restored Twinkle in the running OpenRGB process without an effect change or a manual reconnect in L-Connect. Startup discovery now tries up to five fresh HID handles. On the tested keyboard, one boot succeeded on the first attempt and another exhausted all five attempts during the initial color-order write. A persistent USB stall can still prevent registration.
 
 ## Features
 

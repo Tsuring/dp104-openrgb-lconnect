@@ -256,7 +256,7 @@ void DetectQueuedDP104Path(const std::string& path)
                         StartupFailureName(failure),
                         lastAttemptDurationMs,
                         attemptNumber < dp104::openrgb::kDp104StartupAttemptLimit
-                            ? "; retrying after 250 ms" : "; giving up");
+                            ? "; retrying with a fresh handle after bounded backoff" : "; giving up");
         });
 
     if(!registered)

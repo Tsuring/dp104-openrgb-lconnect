@@ -1168,6 +1168,34 @@ void TestDp104StartupRetrySucceedsAfterFirstFailure()
           delays[0] == dp104::openrgb::kDp104StartupRetryDelayMs);
 }
 
+void TestDp104StartupRetrySucceedsAfterExtendedBackoff()
+{
+    using dp104::openrgb::Dp104StartupFailure;
+    unsigned attempts = 0u;
+    unsigned registrations = 0u;
+    std::vector<unsigned> delays;
+
+    const bool registered = dp104::openrgb::RunDp104StartupRetries(
+        true,
+        [&](unsigned attemptNumber)
+        {
+            ++attempts;
+            CHECK(attemptNumber == attempts);
+            CHECK(registrations == 0u);
+            return attemptNumber < dp104::openrgb::kDp104StartupAttemptLimit
+                ? Dp104StartupFailure::ColorOrderRestore
+                : Dp104StartupFailure::None;
+        },
+        [&]() { ++registrations; },
+        [&](unsigned delayMs) { delays.push_back(delayMs); },
+        [&](unsigned, Dp104StartupFailure) {});
+
+    CHECK(registered);
+    CHECK(attempts == dp104::openrgb::kDp104StartupAttemptLimit);
+    CHECK(registrations == 1u);
+    CHECK((delays == std::vector<unsigned>{250u, 250u, 1000u, 2000u}));
+}
+
 void TestDp104DeferredDetectionQueuesCopiedPathAndDeduplicates()
 {
     dp104::openrgb::Dp104DeferredDetectionQueue queue;
@@ -1259,11 +1287,16 @@ void TestDp104StartupRetryExhaustionDoesNotRegister()
     CHECK(registrations == 0u);
     CHECK(failures.size() == dp104::openrgb::kDp104StartupAttemptLimit);
     CHECK(delays.size() == dp104::openrgb::kDp104StartupAttemptLimit - 1u);
-    if(delays.size() >= 2u)
+    const std::vector<unsigned> expectedDelays = {250u, 250u, 1000u, 2000u};
+    CHECK(delays == expectedDelays);
+    unsigned delayBudgetMs = 0u;
+    for(unsigned delayMs : delays)
     {
-        CHECK(delays[0] == dp104::openrgb::kDp104StartupRetryDelayMs);
-        CHECK(delays[1] == dp104::openrgb::kDp104StartupRetryDelayMs);
+        delayBudgetMs += delayMs;
     }
+    /* Observed F1 attempts time out at 1 s: 5 attempts + 3.5 s waits. */
+    CHECK(delayBudgetMs +
+          dp104::openrgb::kDp104StartupAttemptLimit * 1000u == 8500u);
 }
 
 void TestDp104StartupRetryRejectsMalformedConfigurationWithoutIo()
@@ -1295,6 +1328,7 @@ void TestDp104StartupRetryRejectsMalformedConfigurationWithoutIo()
 int main()
 {
     TestDp104StartupRetrySucceedsAfterFirstFailure();
+    TestDp104StartupRetrySucceedsAfterExtendedBackoff();
     TestDp104StartupRetryExhaustionDoesNotRegister();
     TestDp104StartupRetryRejectsMalformedConfigurationWithoutIo();
     TestDp104DeferredDetectionQueuesCopiedPathAndDeduplicates();
